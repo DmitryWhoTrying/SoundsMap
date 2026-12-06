@@ -33,6 +33,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import ssl, certifi
+
 ROOT = Path(__file__).resolve().parent
 RAW = ROOT / "data" / "raw"
 LOG_PATH = ROOT / "data" / "collection_log.jsonl"
@@ -130,7 +132,8 @@ class Collector:
                 "Content-Type": "application/x-www-form-urlencoded",
             },
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
             body = json.loads(resp.read().decode())
         self.token = body["access_token"]
         self.token_deadline = time.time() + int(body.get("expires_in", 3600)) - 60
