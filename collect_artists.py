@@ -37,13 +37,14 @@ import ssl, certifi
 
 ROOT = Path(__file__).resolve().parent
 RAW = ROOT / "data" / "raw"
+CACHE = ROOT / "data" / "cache"
 LOG_PATH = ROOT / "data" / "collection_log.jsonl"
 REPORT_PATH = ROOT / "data" / "report.txt"
 TARGET = 50
 API = "https://api.spotify.com/v1"
-MIN_INTERVAL = 0.2
+MIN_INTERVAL = 1
 ALBUM_PAGE_SIZE = 10
-ALBUM_TARGET = 30
+ALBUM_TARGET = 50
 
 
 def utc_now():
@@ -86,6 +87,7 @@ class Collector:
         self.client_secret = None
         self.last_request = 0.0
         self.cache = {}
+        self.saved_urls = {}
         self.log_fh = None
         self.seq = 0
         self.collected = []
@@ -154,19 +156,60 @@ class Collector:
             removed += 1
         return removed
 
-    def load_cache(self):
-        if not RAW.is_dir():
-            return
+    @staticmethod
+    def cache_path(kind, url):
+        digest = hashlib.sha1(url.encode()).hexdigest()
+        return CACHE / f"{kind}_{digest}.json"
+
+    @staticmethod
+    def write_json(path, payload):
+        """Write atomically so an interrupted run cannot corrupt the cache."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        os.replace(tmp, path)
+
+    def sync_cache_from_raw(self):
+        """Copy successful responses left in raw/ into the persistent cache."""
+        CACHE.mkdir(parents=True, exist_ok=True)
+        existing = {path.name for path in CACHE.glob("*.json")}
+        copied = 0
         for path in RAW.glob("*.json"):
             try:
                 meta = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
             url = meta.get("request_url")
+            if not url or meta.get("http_status") != 200:
+                continue
+            cache_path = self.cache_path(meta.get("endpoint") or "response", url)
+            if cache_path.name in existing:
+                continue
+            self.write_json(cache_path, meta)
+            existing.add(cache_path.name)
+            copied += 1
+        return copied
+
+    def load_cache(self):
+        """Index cached responses by URL. Bodies are read lazily on hits."""
+        self.cache = {}
+        if not CACHE.is_dir():
+            return
+        for path in CACHE.glob("*.json"):
+            try:
+                meta = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            url = meta.get("request_url")
             if url and meta.get("http_status") == 200:
-                self.cache[url] = (200, meta.get("body"), str(path))
+                self.cache[url] = str(path)
 
     def save(self, external_id, kind, url, status, body):
+        saved = self.saved_urls.get(url)
+        if saved:
+            return saved
         self.seq += 1
         digest = hashlib.sha1(url.encode()).hexdigest()[:8]
         safe = "".join(
@@ -182,7 +225,10 @@ class Collector:
             "http_status": status,
             "body": body,
         }
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.write_json(path, payload)
+        if status == 200:
+            self.write_json(self.cache_path(kind, url), payload)
+        self.saved_urls[url] = str(path)
         return str(path)
 
     def http_get(self, url):
@@ -231,16 +277,24 @@ class Collector:
         sys.exit(1)
 
     def fetch(self, url, external_id, kind):
-        cached = self.cache.get(url)
-        if cached:
-            self.log(
-                "cache_hit",
-                endpoint=kind,
-                external_id=external_id,
-                request_url=url,
-                file=cached[2],
-            )
-            return cached
+        cached_path = self.cache.get(url)
+        if cached_path:
+            try:
+                meta = json.loads(Path(cached_path).read_text(encoding="utf-8"))
+                body = meta.get("body")
+            except (OSError, json.JSONDecodeError):
+                self.cache.pop(url, None)
+            else:
+                path = self.save(external_id, kind, url, 200, body)
+                self.log(
+                    "cache_hit",
+                    endpoint=kind,
+                    external_id=external_id,
+                    request_url=url,
+                    source=cached_path,
+                    file=path,
+                )
+                return 200, body, path
         delay = 1
         refreshed = False
         for _attempt in range(6):
@@ -594,10 +648,17 @@ class Collector:
         print(text, flush=True)
 
     def run(self, seeds):
-        removed = self.clear_raw()
         RAW.mkdir(parents=True, exist_ok=True)
-        print(f"Cleared {RAW}: {removed} entries removed", flush=True)
+        CACHE.mkdir(parents=True, exist_ok=True)
+        migrated = self.sync_cache_from_raw()
+        removed = self.clear_raw()
         self.load_cache()
+        print(
+            f"Cleared {RAW}: {removed} entries removed; "
+            f"cached responses: {len(self.cache)}"
+            + (f" (migrated {migrated} from raw)" if migrated else ""),
+            flush=True,
+        )
         nums = []
         for cached in RAW.glob("*.json"):
             head = cached.name.split("_", 1)[0]
@@ -648,6 +709,11 @@ class Collector:
                 queued_left=len(self.queue),
             )
             self.write_report()
+        
+        except KeyboardInterrupt:
+            self.stopped_reason = f"INTERRUPTED at {len(self.collected)} artists"
+            self.write_report()
+            raise
         finally:
             if self.log_fh:
                 self.log_fh.close()
