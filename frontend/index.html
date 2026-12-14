@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SoundsMap — граф коллабораций</title>
+  <link rel="stylesheet" href="css/style.css" />
+  <script src="https://d3js.org/d3.v7.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <h1>SoundsMap</h1>
+    <input id="search" type="search" placeholder="Поиск артиста…" />
+    <label class="filter">
+      Мин. коллабораций:
+      <input id="minCollab" type="number" min="1" value="1" />
+    </label>
+    <button id="resetView">Сбросить вид</button>
+  </header>
+
+  <main>
+    <svg id="graph"></svg>
+    <aside id="panel" class="panel hidden">
+      <button id="closePanel">×</button>
+      <div id="panelContent"></div>
+    </aside>
+  </main>
+
+  <div id="tooltip" class="tooltip hidden"></div>
+
+  <script src="js/api.js"></script>
+  <script src="js/graph.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>
